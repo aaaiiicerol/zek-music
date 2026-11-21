@@ -8,3 +8,5 @@
 *.appimage
 /dist
 /portable
+*.msix
+*.exe
