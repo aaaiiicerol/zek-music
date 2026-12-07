@@ -2233,6 +2233,29 @@ impl ZekApp {
                 media_keys::MediaKeyCmd::Toggle => self.handle(Act::MediaToggle),
             }
         }
+        // Botões da Thumbnail Toolbar na barra de tarefas (Windows)
+        #[cfg(windows)]
+        {
+            use windows::Win32::UI::WindowsAndMessaging::{PeekMessageW, PM_REMOVE, WM_COMMAND};
+            use windows::Win32::Foundation::HWND;
+            if let Some(hwnd) = self.ctx.hwnd() {
+                unsafe {
+                    let mut msg: MSG = std::mem::zeroed();
+                    while PeekMessageW(&mut msg, hwnd, 0, 0, PM_REMOVE).as_bool() {
+                        if msg.message == WM_COMMAND {
+                            match msg.wParam.0 as i32 {
+                                media_keys::HOTKEY_ID_PREV => self.handle(Act::MediaPrev),
+                                media_keys::HOTKEY_ID_NEXT => self.handle(Act::MediaNext),
+                                media_keys::HOTKEY_ID_TOGGLE => self.handle(Act::MediaToggle),
+                                _ => {}
+                            }
+                        }
+                        TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                }
+            }
+        }
         // Guarda de vez em quando o ponto onde parou (música, volume, posição)
         if self.last_session_save.elapsed() >= Duration::from_secs(15) {
             self.last_session_save = Instant::now();
@@ -3434,7 +3457,7 @@ fn build_viewport() -> egui::ViewportBuilder {
 // ───────────────────────── Mídia e teclas globais (Windows) ─────────────────────────
 #[cfg(windows)]
 mod media_keys {
-    use std::sync::mpsc::{Sender, Receiver};
+    use std::sync::mpsc::{self, Sender, Receiver};
     use std::thread;
 
     use windows::Win32::Foundation::{HWND, HINSTANCE, RECT};
@@ -3466,8 +3489,6 @@ mod media_keys {
     const HOTKEY_ID_NEXT: i32 = 2;
     const HOTKEY_ID_TOGGLE: i32 = 3;
 
-    const TBN_THUMBBUTTON: u32 = 0x400 + 1300;
-
     pub struct ThumbToolbar {
         pub hwnd: HWND,
         pub hinstance: HINSTANCE,
@@ -3480,13 +3501,14 @@ mod media_keys {
         }
 
         pub fn setup(&self) {
-            let _ = unsafe { ITaskbarList3::CreateInstance() };
+            unsafe {
+                let _ = ITaskbarList3::CreateInstance();
+            }
         }
 
         pub fn add_thumb_buttons(&self, hwnd: HWND) {
             unsafe {
-                let taskbar: Option<ITaskbarList3> = ITaskbarList3::CreateInstance().ok();
-                if let Some(tb) = taskbar {
+                if let Ok(tb) = ITaskbarList3::CreateInstance() {
                     let _ = tb.HrInit();
                     let _ = tb.AddThumbButtons(hwnd, &[
                         THUMBBUTTON {
@@ -3515,21 +3537,21 @@ mod media_keys {
             }
         }
 
-        fn load_icon(&self, path: &str, w: i32, h: i32) -> Result<HBITMAP, windows::core::Error> {
+        fn load_icon(&self, path: &str, w: i32, h: i32) -> Option<HBITMAP> {
             unsafe {
                 let factory: IWICImagingFactory = windows::core::CoCreateInstance(
                     &windows::Win32::Graphics::Imaging::CLSID_WICImagingFactory,
                     None,
                     windows::Win32::System::Com::CLSCTX_INPROC_SERVER,
-                )?;
+                ).ok()?;
                 let decoder: IWICBitmapDecoder = factory.CreateDecoderFromFilename(
                     windows::core::PCWSTR::from_str(path),
                     None,
                     windows::Win32::System::IO::GENERIC_READ,
                     WICConvertBitmapOption::WICDecodeMetadataCacheOnLoad,
-                )?;
-                let frame: IWICBitmapFrameDecode = decoder.GetFrame(0)?;
-                let converter: IWICFormatConverter = factory.CreateFormatConverter()?;
+                ).ok()?;
+                let frame: IWICBitmapFrameDecode = decoder.GetFrame(0).ok()?;
+                let converter: IWICFormatConverter = factory.CreateFormatConverter().ok()?;
                 converter.Initialize(
                     &frame,
                     &windows::Win32::Graphics::Imaging::GUID_WICPixelFormat32bppPBGRA,
@@ -3537,7 +3559,7 @@ mod media_keys {
                     None,
                     0.0,
                     WICBitmapPaletteType::WICBitmapPaletteTypeCustom,
-                )?;
+                ).ok()?;
                 let mut size = windows::Win32::Foundation::SIZE { cx: w as u32, cy: h as u32 };
                 let mut bitmap_info = windows::Win32::Graphics::Gdi::BITMAPINFO {
                     bmiHeader: windows::Win32::Graphics::Gdi::BITMAPINFOHEADER {
@@ -3566,7 +3588,7 @@ mod media_keys {
                     &mut bits as *mut *mut u8 as *mut *mut std::ffi::c_void,
                     None,
                     0,
-                )?;
+                ).ok()?;
                 GetDIBits(
                     hdc,
                     hbmp,
@@ -3583,7 +3605,7 @@ mod media_keys {
                     Some(std::slice::from_raw_parts_mut(bits, size.cx as usize * size.cy as usize * 4)),
                 );
                 windows::Win32::Graphics::Gdi::DeleteDC(hdc);
-                Ok(hbmp)
+                Some(hbmp)
             }
         }
     }
