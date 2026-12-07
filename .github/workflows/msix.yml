@@ -15,9 +15,30 @@ jobs:
       - name: Instalar Inno Setup 6
         shell: pwsh
         run: |
-          $isUrl = "https://jrsoftware.org/downloads/ISPack.exe"
+          $isUrls = @(
+            "https://jrsoftware.org/downloads/ispack.exe",
+            "https://github.com/jrsoftware/ispack/releases/download/6.2.2/ISPack.exe"
+          )
           $isPath = "$env:RUNNER_TEMP\innosetup.exe"
-          Invoke-WebRequest -Uri $isUrl -OutFile $isPath
+          $success = $false
+          foreach ($url in $isUrls) {
+            try {
+              Write-Host "Tentando baixar: $url"
+              Invoke-WebRequest -Uri $url -OutFile $isPath -UserAgent "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+              if (Test-Path $isPath -PathType Leaf) {
+                $size = (Get-Item $isPath).Length
+                Write-Host "Baixado com sucesso: $size bytes"
+                $success = $true
+                break
+              }
+            } catch {
+              Write-Host "Falhou: $($_.Exception.Message)"
+            }
+          }
+          if (-not $success) {
+            Write-Error "Não foi possível baixar o Inno Setup 6 de nenhuma URL"
+            exit 1
+          }
           Start-Process -FilePath $isPath -ArgumentList "/SP-", "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NOCANCEL", "/NOICONS" -Wait
           echo "Inno Setup instalado"
 
