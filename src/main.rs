@@ -3547,8 +3547,12 @@ fn main() -> eframe::Result<()> {
     log_init();
     // Define o AppUserModelID para que a Thumbnail Toolbar e as associações de arquivo funcionem corretamente no Windows
     unsafe {
+        let wide: Vec<u16> = std::ffi::OsStr::new("aaaiiicerol.ZekMusic")
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
         let _ = windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID(
-            windows::core::PCWSTR::from("aaaiiicerol.ZekMusic"),
+            windows::core::PCWSTR::from_raw(wide.as_ptr()),
         );
     }
     // 1ª tentativa: DirectX (funciona até em máquinas virtuais, sem placa de vídeo)
