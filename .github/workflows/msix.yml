@@ -15,7 +15,7 @@ jobs:
       - name: Instalar Inno Setup 6
         shell: pwsh
         run: |
-          $isUrl = "https://jrsoftware.org/downloads/is-6.exe"
+          $isUrl = "https://jrsoftware.org/downloads/ISPack.exe"
           $isPath = "$env:RUNNER_TEMP\innosetup.exe"
           Invoke-WebRequest -Uri $isUrl -OutFile $isPath
           Start-Process -FilePath $isPath -ArgumentList "/SP-", "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NOCANCEL", "/NOICONS" -Wait
