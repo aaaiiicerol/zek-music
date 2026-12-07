@@ -3545,6 +3545,7 @@ fn main() -> eframe::Result<()> {
 #[cfg(windows)]
 fn main() -> eframe::Result<()> {
     log_init();
+    use std::os::windows::ffi::OsStrExt;
     // Define o AppUserModelID para que a Thumbnail Toolbar e as associações de arquivo funcionem corretamente no Windows
     unsafe {
         let wide: Vec<u16> = std::ffi::OsStr::new("aaaiiicerol.ZekMusic")
