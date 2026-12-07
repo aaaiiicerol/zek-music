@@ -1727,15 +1727,6 @@ struct ZekApp {
     media_tx: Sender<media_keys::MediaKeyCmd>,
     #[cfg(windows)]
     media_rx: Receiver<media_keys::MediaKeyCmd>,
-    /// Toolbar de miniaturas na barra de tarefas (Windows).
-    #[cfg(windows)]
-    thumb_toolbar: Option<media_keys::ThumbToolbar>,
-    /// Se a thumb toolbar já foi configurada na janela (Windows).
-    #[cfg(windows)]
-    thumb_toolbar_configured: bool,
-    /// Último estado de reprodução conhecido da thumb toolbar (Windows).
-    #[cfg(windows)]
-    thumb_toolbar_playing: bool,
     /// Playlist sendo arrastada na lista (para reordenar ao soltar).
     drag_pl: Option<u64>,
     drag_target: Option<usize>,
@@ -1845,12 +1836,6 @@ impl ZekApp {
             media_tx,
             #[cfg(windows)]
             media_rx,
-            #[cfg(windows)]
-            thumb_toolbar: Some(media_keys::ThumbToolbar::new(cc.egui_ctx.hwnd().unwrap_or_default())),
-            #[cfg(windows)]
-            thumb_toolbar_configured: false,
-            #[cfg(windows)]
-            thumb_toolbar_playing: false,
         };
         app.refresh_root_ok();
         if !abertos.is_empty() {
@@ -2237,44 +2222,6 @@ impl ZekApp {
                 media_keys::MediaKeyCmd::Prev => self.handle(Act::MediaPrev),
                 media_keys::MediaKeyCmd::Next => self.handle(Act::MediaNext),
                 media_keys::MediaKeyCmd::Toggle => self.handle(Act::MediaToggle),
-            }
-        }
-        // Botões da Thumbnail Toolbar na barra de tarefas (Windows)
-        #[cfg(windows)]
-        {
-            use windows::Win32::UI::WindowsAndMessaging::{PeekMessageW, PM_REMOVE, WM_COMMAND};
-            use windows::Win32::Foundation::HWND;
-            let playing = self.snap.active && !self.snap.paused;
-            if let Some(hwnd) = self.ctx.hwnd() {
-                // Configura inicialmente quando o HWND estiver pronto
-                if !self.thumb_toolbar_configured {
-                    if let Some(tt) = &self.thumb_toolbar {
-                        tt.add_thumb_buttons(hwnd, playing);
-                        self.thumb_toolbar_configured = true;
-                        self.thumb_toolbar_playing = playing;
-                    }
-                } else if playing != self.thumb_toolbar_playing {
-                    // Atualiza o ícone de play/pause quando o estado muda
-                    if let Some(tt) = &self.thumb_toolbar {
-                        tt.update_thumb_buttons(hwnd, playing);
-                        self.thumb_toolbar_playing = playing;
-                    }
-                }
-                unsafe {
-                    let mut msg: MSG = std::mem::zeroed();
-                    while PeekMessageW(&mut msg, hwnd, 0, 0, PM_REMOVE).as_bool() {
-                        if msg.message == WM_COMMAND {
-                            match msg.wParam.0 as i32 {
-                                media_keys::HOTKEY_ID_PREV => self.handle(Act::MediaPrev),
-                                media_keys::HOTKEY_ID_NEXT => self.handle(Act::MediaNext),
-                                media_keys::HOTKEY_ID_TOGGLE => self.handle(Act::MediaToggle),
-                                _ => {}
-                            }
-                        }
-                        TranslateMessage(&msg);
-                        DispatchMessageW(&msg);
-                    }
-                }
             }
         }
         // Guarda de vez em quando o ponto onde parou (música, volume, posição)
@@ -3478,20 +3425,16 @@ fn build_viewport() -> egui::ViewportBuilder {
 // ───────────────────────── Mídia e teclas globais (Windows) ─────────────────────────
 #[cfg(windows)]
 mod media_keys {
-    use std::sync::mpsc::{Sender, Receiver};
+    use std::sync::mpsc::Sender;
     use std::thread;
 
-    use windows::Win32::Foundation::{HWND, HINSTANCE};
-    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         RegisterHotKey, UnregisterHotKey, VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE,
         VK_MEDIA_PREV_TRACK, MOD_NOREPEAT,
     };
-    use windows::Win32::UI::Shell::Common::{
-        ITaskbarList3, ThumbButtonFlags, ThumbButtonMask, THUMBBUTTON,
-    };
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetMessageW, TranslateMessage, DispatchMessageW, MSG, WM_HOTKEY, WM_COMMAND,
+        GetMessageW, TranslateMessage, DispatchMessageW, MSG, WM_HOTKEY,
     };
 
     pub enum MediaKeyCmd {
@@ -3503,160 +3446,6 @@ mod media_keys {
     const HOTKEY_ID_PREV: i32 = 1;
     const HOTKEY_ID_NEXT: i32 = 2;
     const HOTKEY_ID_TOGGLE: i32 = 3;
-
-    pub struct ThumbToolbar {
-        pub hwnd: HWND,
-        pub hinstance: HINSTANCE,
-    }
-
-    impl ThumbToolbar {
-        pub fn new(hwnd: HWND) -> Self {
-            let hinstance = unsafe { GetModuleHandleW(None).unwrap() };
-            Self { hwnd, hinstance }
-        }
-
-        pub fn setup(&self) {
-            unsafe {
-                let _ = ITaskbarList3::CreateInstance();
-            }
-        }
-
-    fn make_icon(&self, play_pause: bool) -> HBITMAP {
-        unsafe {
-            let hdc = windows::Win32::Graphics::Gdi::CreateCompatibleDC(None);
-            let mut bi = windows::Win32::Graphics::Gdi::BITMAPINFO {
-                bmiHeader: windows::Win32::Graphics::Gdi::BITMAPINFOHEADER {
-                    biSize: std::mem::size_of::<windows::Win32::Graphics::Gdi::BITMAPINFOHEADER>() as u32,
-                    biWidth: 16,
-                    biHeight: -16,
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    biCompression: windows::Win32::Graphics::Gdi::BI_RGB.0 as u32,
-                    biSizeImage: 0,
-                    biXPelsPerMeter: 0,
-                    biYPelsPerMeter: 0,
-                    biClrUsed: 0,
-                    biClrImportant: 0,
-                },
-                bmiColors: [windows::Win32::Graphics::Gdi::RGBQUAD::default(); 1],
-            };
-            let mut bits: *mut u8 = std::ptr::null_mut();
-            let hbmp = windows::Win32::Graphics::Gdi::CreateDIBSection(
-                hdc,
-                &mut bi,
-                windows::Win32::Graphics::Gdi::DIB_RGB_COLORS,
-                &mut bits as *mut *mut u8 as *mut *mut std::ffi::c_void,
-                None,
-                0,
-            ).unwrap_or_default();
-            windows::Win32::Graphics::Gdi::DeleteDC(hdc);
-
-            if !hbmp.is_invalid() {
-                // Cor azul do Zek Music
-                for i in 0..(16 * 16 * 4) {
-                    *bits.add(i) = match i % 4 {
-                        0 => 200, // B
-                        1 => 100, // G
-                        2 => 50,  // R
-                        3 => 255, // A
-                        _ => 0,
-                    }
-                }
-                // Se play/pause, desenhar um triângulo simples no centro (branco)
-                if play_pause {
-                    for y in 5..11 {
-                        for x in 7..11 {
-                            let idx = (y * 16 + x) * 4;
-                            bits.add(idx).write(255);
-                            bits.add(idx + 1).write(255);
-                            bits.add(idx + 2).write(255);
-                            bits.add(idx + 3).write(255);
-                        }
-                    }
-                }
-            }
-            hbmp
-        }
-    }
-
-    pub fn add_thumb_buttons(&self, hwnd: HWND, playing: bool) {
-        unsafe {
-            if let Ok(tb) = ITaskbarList3::CreateInstance() {
-                let _ = tb.HrInit();
-                let hbmp_prev = self.make_icon(false);
-                let hbmp_toggle = self.make_icon(playing);
-                let hbmp_next = self.make_icon(false);
-
-                let _ = tb.AddThumbButtons(hwnd, &[
-                    THUMBBUTTON {
-                        dwMask: ThumbButtonMask::ICON | ThumbButtonMask::TOOLTIP,
-                        dwFlags: ThumbButtonFlags::DISMISSONCLICK,
-                        iId: HOTKEY_ID_PREV as u32,
-                        hIcon: hbmp_prev,
-                        szTip: [0u16; 260],
-                    },
-                    THUMBBUTTON {
-                        dwMask: ThumbButtonMask::ICON | ThumbButtonMask::TOOLTIP,
-                        dwFlags: ThumbButtonFlags::DISMISSONCLICK,
-                        iId: HOTKEY_ID_TOGGLE as u32,
-                        hIcon: hbmp_toggle,
-                        szTip: [0u16; 260],
-                    },
-                    THUMBBUTTON {
-                        dwMask: ThumbButtonMask::ICON | ThumbButtonMask::TOOLTIP,
-                        dwFlags: ThumbButtonFlags::DISMISSONCLICK,
-                        iId: HOTKEY_ID_NEXT as u32,
-                        hIcon: hbmp_next,
-                        szTip: [0u16; 260],
-                    },
-                ]);
-
-                let _ = windows::Win32::Graphics::Gdi::DeleteObject(hbmp_prev);
-                let _ = windows::Win32::Graphics::Gdi::DeleteObject(hbmp_toggle);
-                let _ = windows::Win32::Graphics::Gdi::DeleteObject(hbmp_next);
-            }
-        }
-    }
-
-    pub fn update_thumb_buttons(&self, hwnd: HWND, playing: bool) {
-        unsafe {
-            if let Ok(tb) = ITaskbarList3::CreateInstance() {
-                let _ = tb.HrInit();
-                let hbmp_prev = self.make_icon(false);
-                let hbmp_toggle = self.make_icon(playing);
-                let hbmp_next = self.make_icon(false);
-
-                let _ = tb.AddThumbButtons(hwnd, &[
-                    THUMBBUTTON {
-                        dwMask: ThumbButtonMask::ICON,
-                        dwFlags: ThumbButtonFlags::DISMISSONCLICK,
-                        iId: HOTKEY_ID_PREV as u32,
-                        hIcon: hbmp_prev,
-                        szTip: [0u16; 260],
-                    },
-                    THUMBBUTTON {
-                        dwMask: ThumbButtonMask::ICON,
-                        dwFlags: ThumbButtonFlags::DISMISSONCLICK,
-                        iId: HOTKEY_ID_TOGGLE as u32,
-                        hIcon: hbmp_toggle,
-                        szTip: [0u16; 260],
-                    },
-                    THUMBBUTTON {
-                        dwMask: ThumbButtonMask::ICON,
-                        dwFlags: ThumbButtonFlags::DISMISSONCLICK,
-                        iId: HOTKEY_ID_NEXT as u32,
-                        hIcon: hbmp_next,
-                        szTip: [0u16; 260],
-                    },
-                ]);
-
-                let _ = windows::Win32::Graphics::Gdi::DeleteObject(hbmp_prev);
-                let _ = windows::Win32::Graphics::Gdi::DeleteObject(hbmp_toggle);
-                let _ = windows::Win32::Graphics::Gdi::DeleteObject(hbmp_next);
-            }
-        }
-    }
-}
 
     pub fn start_hotkey_thread(tx: Sender<MediaKeyCmd>) {
         thread::spawn(move || {
@@ -3758,8 +3547,8 @@ fn main() -> eframe::Result<()> {
     log_init();
     // Define o AppUserModelID para que a Thumbnail Toolbar e as associações de arquivo funcionem corretamente no Windows
     unsafe {
-        let _ = windows::Win32::Shell::SetCurrentProcessExplicitAppUserModelID(
-            windows::core::PCWSTR::from_str("aaaiiicerol.ZekMusic"),
+        let _ = windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID(
+            windows::core::PCWSTR::from("aaaiiicerol.ZekMusic"),
         );
     }
     // 1ª tentativa: DirectX (funciona até em máquinas virtuais, sem placa de vídeo)
