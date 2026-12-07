@@ -4792,7 +4792,7 @@ dependencies = [
 
 [[package]]
 name = "zek-music"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "dirs",
  "eframe",
@@ -4808,6 +4808,7 @@ dependencies = [
  "symphonia",
  "ureq",
  "wgpu",
+ "windows 0.52.0",
  "winresource",
 ]
 
