@@ -1727,6 +1727,9 @@ struct ZekApp {
     media_tx: Sender<media_keys::MediaKeyCmd>,
     #[cfg(windows)]
     media_rx: Receiver<media_keys::MediaKeyCmd>,
+    /// Toolbar de miniaturas na barra de tarefas (Windows).
+    #[cfg(windows)]
+    thumb_toolbar: Option<media_keys::ThumbToolbar>,
     /// Playlist sendo arrastada na lista (para reordenar ao soltar).
     drag_pl: Option<u64>,
     drag_target: Option<usize>,
@@ -1836,8 +1839,14 @@ impl ZekApp {
             media_tx,
             #[cfg(windows)]
             media_rx,
+            #[cfg(windows)]
+            thumb_toolbar: Some(media_keys::ThumbToolbar::new(cc.egui_ctx.hwnd().unwrap_or_default())),
         };
         app.refresh_root_ok();
+        #[cfg(windows)]
+        if let Some(tt) = &app.thumb_toolbar {
+            tt.add_thumb_buttons(app.ctx.hwnd().unwrap_or_default());
+        }
         if !abertos.is_empty() {
             app.restore = None;
             app.open_files(abertos);
@@ -3428,13 +3437,23 @@ mod media_keys {
     use std::sync::mpsc::{Sender, Receiver};
     use std::thread;
 
-    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Foundation::{HWND, HINSTANCE, RECT};
+    use windows::Win32::Graphics::Gdi::{DeleteObject, GetDIBits, HBITMAP};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::System::Threading::INFINITE;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         RegisterHotKey, UnregisterHotKey, VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE,
         VK_MEDIA_PREV_TRACK, MOD_NOREPEAT,
     };
+    use windows::Win32::UI::Shell::Common::{
+        ITaskbarList3, ThumbButtonFlags, ThumbButtonMask, THUMBBUTTON,
+    };
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetMessageW, TranslateMessage, DispatchMessageW, MSG, WM_HOTKEY,
+        GetMessageW, TranslateMessage, DispatchMessageW, MSG, WM_HOTKEY, WM_COMMAND,
+    };
+    use windows::Win32::Graphics::Imaging::{
+        IWICImagingFactory, IWICBitmapDecoder, IWICBitmapFrameDecode, IWICFormatConverter,
+        WICBitmapDitherType, WICBitmapPaletteType, WICConvertBitmapOption,
     };
 
     pub enum MediaKeyCmd {
@@ -3447,10 +3466,131 @@ mod media_keys {
     const HOTKEY_ID_NEXT: i32 = 2;
     const HOTKEY_ID_TOGGLE: i32 = 3;
 
+    const TBN_THUMBBUTTON: u32 = 0x400 + 1300;
+
+    pub struct ThumbToolbar {
+        pub hwnd: HWND,
+        pub hinstance: HINSTANCE,
+    }
+
+    impl ThumbToolbar {
+        pub fn new(hwnd: HWND) -> Self {
+            let hinstance = unsafe { GetModuleHandleW(None).unwrap() };
+            Self { hwnd, hinstance }
+        }
+
+        pub fn setup(&self) {
+            let _ = unsafe { ITaskbarList3::CreateInstance() };
+        }
+
+        pub fn add_thumb_buttons(&self, hwnd: HWND) {
+            unsafe {
+                let taskbar: Option<ITaskbarList3> = ITaskbarList3::CreateInstance().ok();
+                if let Some(tb) = taskbar {
+                    let _ = tb.HrInit();
+                    let _ = tb.AddThumbButtons(hwnd, &[
+                        THUMBBUTTON {
+                            dwMask: ThumbButtonMask::ICON | ThumbButtonMask::TOOLTIP,
+                            dwFlags: ThumbButtonFlags::NONE,
+                            iId: HOTKEY_ID_PREV as u32,
+                            hIcon: self.load_icon("packaging/zek-music.ico", 16, 16).unwrap_or_default(),
+                            szTip: [0u16; 260],
+                        },
+                        THUMBBUTTON {
+                            dwMask: ThumbButtonMask::ICON | ThumbButtonMask::TOOLTIP,
+                            dwFlags: ThumbButtonFlags::NONE,
+                            iId: HOTKEY_ID_TOGGLE as u32,
+                            hIcon: self.load_icon("packaging/zek-music.ico", 16, 16).unwrap_or_default(),
+                            szTip: [0u16; 260],
+                        },
+                        THUMBBUTTON {
+                            dwMask: ThumbButtonMask::ICON | ThumbButtonMask::TOOLTIP,
+                            dwFlags: ThumbButtonFlags::NONE,
+                            iId: HOTKEY_ID_NEXT as u32,
+                            hIcon: self.load_icon("packaging/zek-music.ico", 16, 16).unwrap_or_default(),
+                            szTip: [0u16; 260],
+                        },
+                    ]);
+                }
+            }
+        }
+
+        fn load_icon(&self, path: &str, w: i32, h: i32) -> Result<HBITMAP, windows::core::Error> {
+            unsafe {
+                let factory: IWICImagingFactory = windows::core::CoCreateInstance(
+                    &windows::Win32::Graphics::Imaging::CLSID_WICImagingFactory,
+                    None,
+                    windows::Win32::System::Com::CLSCTX_INPROC_SERVER,
+                )?;
+                let decoder: IWICBitmapDecoder = factory.CreateDecoderFromFilename(
+                    windows::core::PCWSTR::from_str(path),
+                    None,
+                    windows::Win32::System::IO::GENERIC_READ,
+                    WICConvertBitmapOption::WICDecodeMetadataCacheOnLoad,
+                )?;
+                let frame: IWICBitmapFrameDecode = decoder.GetFrame(0)?;
+                let converter: IWICFormatConverter = factory.CreateFormatConverter()?;
+                converter.Initialize(
+                    &frame,
+                    &windows::Win32::Graphics::Imaging::GUID_WICPixelFormat32bppPBGRA,
+                    WICBitmapDitherType::WICBitmapDitherTypeNone,
+                    None,
+                    0.0,
+                    WICBitmapPaletteType::WICBitmapPaletteTypeCustom,
+                )?;
+                let mut size = windows::Win32::Foundation::SIZE { cx: w as u32, cy: h as u32 };
+                let mut bitmap_info = windows::Win32::Graphics::Gdi::BITMAPINFO {
+                    bmiHeader: windows::Win32::Graphics::Gdi::BITMAPINFOHEADER {
+                        biSize: std::mem::size_of::<windows::Win32::Graphics::Gdi::BITMAPINFOHEADER>() as u32,
+                        biWidth: size.cx as i32,
+                        biHeight: -size.cy as i32,
+                        biPlanes: 1,
+                        biBitCount: 32,
+                        biCompression: windows::Win32::Graphics::Gdi::BI_RGB.0 as u32,
+                        biSizeImage: 0,
+                        biXPelsPerMeter: 0,
+                        biYPelsPerMeter: 0,
+                        biClrUsed: 0,
+                        biClrImportant: 0,
+                    },
+                    bmiColors: [windows::Win32::Graphics::Gdi::RGBQUAD {
+                        rgbBlue: 0, rgbGreen: 0, rgbRed: 0, rgbReserved: 0,
+                    }; 1],
+                };
+                let mut bits: *mut u8 = std::ptr::null_mut();
+                let hdc = windows::Win32::Graphics::Gdi::CreateCompatibleDC(None);
+                let hbmp = windows::Win32::Graphics::Gdi::CreateDIBSection(
+                    hdc,
+                    &mut bitmap_info,
+                    windows::Win32::Graphics::Gdi::DIB_RGB_COLORS,
+                    &mut bits as *mut *mut u8 as *mut *mut std::ffi::c_void,
+                    None,
+                    0,
+                )?;
+                GetDIBits(
+                    hdc,
+                    hbmp,
+                    0,
+                    size.cy,
+                    Some(bits as *mut std::ffi::c_void),
+                    &mut bitmap_info,
+                    windows::Win32::Graphics::Gdi::DIB_RGB_COLORS,
+                );
+                let _ = converter.CopyPixels(
+                    None,
+                    size.cx * 4,
+                    size.cx * size.cy * 4,
+                    Some(std::slice::from_raw_parts_mut(bits, size.cx as usize * size.cy as usize * 4)),
+                );
+                windows::Win32::Graphics::Gdi::DeleteDC(hdc);
+                Ok(hbmp)
+            }
+        }
+    }
+
     pub fn start_hotkey_thread(tx: Sender<MediaKeyCmd>) {
         thread::spawn(move || {
             unsafe {
-                // Registrar hotkeys globais de mídia
                 let _ = RegisterHotKey(HWND(0), HOTKEY_ID_PREV, MOD_NOREPEAT, VK_MEDIA_PREV_TRACK.0 as u32);
                 let _ = RegisterHotKey(HWND(0), HOTKEY_ID_NEXT, MOD_NOREPEAT, VK_MEDIA_NEXT_TRACK.0 as u32);
                 let _ = RegisterHotKey(HWND(0), HOTKEY_ID_TOGGLE, MOD_NOREPEAT, VK_MEDIA_PLAY_PAUSE.0 as u32);
