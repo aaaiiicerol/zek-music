@@ -1671,6 +1671,10 @@ enum Act {
     Prev,
     Seek(f32),
     VolChanged,
+    /// Teclas de mídia globais (Windows)
+    MediaPrev,
+    MediaNext,
+    MediaToggle,
 }
 
 struct ZekApp {
@@ -1718,6 +1722,11 @@ struct ZekApp {
     update_info: Option<(String, String)>,
     upd_dismissed: bool,
     show_settings: bool,
+    /// Teclas de mídia globais (Windows).
+    #[cfg(windows)]
+    media_tx: Sender<media_keys::MediaKeyCmd>,
+    #[cfg(windows)]
+    media_rx: Receiver<media_keys::MediaKeyCmd>,
     /// Playlist sendo arrastada na lista (para reordenar ao soltar).
     drag_pl: Option<u64>,
     drag_target: Option<usize>,
@@ -1770,6 +1779,10 @@ impl ZekApp {
         }
         let (cover_tx, cover_rx) = mpsc::channel();
         let (upd_tx, upd_rx) = mpsc::channel();
+        #[cfg(windows)]
+        let (media_tx, media_rx) = mpsc::channel();
+        #[cfg(windows)]
+        media_keys::start_hotkey_thread(media_tx.clone());
         if mud0 {
             // começa silenciado se estava silenciado ao fechar
             let _ = cmd_tx.send(Cmd::Volume(0.0));
@@ -1819,6 +1832,10 @@ impl ZekApp {
             fs_rx,
             dirty_since: None,
             scan_rx: None,
+            #[cfg(windows)]
+            media_tx,
+            #[cfg(windows)]
+            media_rx,
         };
         app.refresh_root_ok();
         if !abertos.is_empty() {
@@ -2198,6 +2215,15 @@ impl ZekApp {
                 log_info(format!("nenhuma versão mais nova que {}", env!("CARGO_PKG_VERSION")));
             }
         }
+        // Teclas de mídia globais (Windows)
+        #[cfg(windows)]
+        while let Ok(cmd) = self.media_rx.try_recv() {
+            match cmd {
+                media_keys::MediaKeyCmd::Prev => self.handle(Act::MediaPrev),
+                media_keys::MediaKeyCmd::Next => self.handle(Act::MediaNext),
+                media_keys::MediaKeyCmd::Toggle => self.handle(Act::MediaToggle),
+            }
+        }
         // Guarda de vez em quando o ponto onde parou (música, volume, posição)
         if self.last_session_save.elapsed() >= Duration::from_secs(15) {
             self.last_session_save = Instant::now();
@@ -2466,6 +2492,15 @@ impl ZekApp {
                 if r.is_err() {
                     log_warn(format!("não foi possível abrir {}", d.display()));
                 }
+            }
+            Act::MediaPrev => {
+                let _ = self.cmd_tx.send(Cmd::Prev);
+            }
+            Act::MediaNext => {
+                let _ = self.cmd_tx.send(Cmd::Next);
+            }
+            Act::MediaToggle => {
+                let _ = self.cmd_tx.send(Cmd::Toggle);
             }
             Act::Toggle => {
                 if self.snap.active || self.snap.has_queue {
@@ -3387,6 +3422,73 @@ fn build_viewport() -> egui::ViewportBuilder {
 }
 
 // ───────────────────────── Testes ─────────────────────────
+// ───────────────────────── Mídia e teclas globais (Windows) ─────────────────────────
+#[cfg(windows)]
+mod media_keys {
+    use std::sync::mpsc::{Sender, Receiver};
+    use std::thread;
+
+    use windows::Win32::Foundation::{HWND, HWND__};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::System::Threading::INFINITE;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        RegisterHotKey, UnregisterHotKey, VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE,
+        VK_MEDIA_PREV_TRACK, MOD_NOREPEAT,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetMessageW, TranslateMessage, DispatchMessageW, MSG, WM_HOTKEY,
+    };
+
+    pub enum MediaKeyCmd {
+        Prev,
+        Next,
+        Toggle,
+    }
+
+    const HOTKEY_ID_PREV: i32 = 1;
+    const HOTKEY_ID_NEXT: i32 = 2;
+    const HOTKEY_ID_TOGGLE: i32 = 3;
+
+    unsafe extern "system" fn hotkey_thread(lparam: isize) -> u32 {
+        let tx: Sender<MediaKeyCmd> = unsafe { std::mem::transmute(lparam as usize) };
+
+        let _hinstance = GetModuleHandleW(None);
+
+        // Registrar hotkeys globais de mídia
+        let _ = RegisterHotKey(HWND(0), HOTKEY_ID_PREV, MOD_NOREPEAT, VK_MEDIA_PREV_TRACK.0 as u32);
+        let _ = RegisterHotKey(HWND(0), HOTKEY_ID_NEXT, MOD_NOREPEAT, VK_MEDIA_NEXT_TRACK.0 as u32);
+        let _ = RegisterHotKey(HWND(0), HOTKEY_ID_TOGGLE, MOD_NOREPEAT, VK_MEDIA_PLAY_PAUSE.0 as u32);
+
+        unsafe {
+            let mut msg: MSG = std::mem::zeroed();
+            while GetMessageW(&mut msg, HWND(0), 0, 0).as_bool() {
+                if msg.message == WM_HOTKEY {
+                    match msg.wParam.0 as i32 {
+                        HOTKEY_ID_PREV => { let _ = tx.send(MediaKeyCmd::Prev); }
+                        HOTKEY_ID_NEXT => { let _ = tx.send(MediaKeyCmd::Next); }
+                        HOTKEY_ID_TOGGLE => { let _ = tx.send(MediaKeyCmd::Toggle); }
+                        _ => {}
+                    }
+                }
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+
+        let _ = UnregisterHotKey(HWND(0), HOTKEY_ID_PREV);
+        let _ = UnregisterHotKey(HWND(0), HOTKEY_ID_NEXT);
+        let _ = UnregisterHotKey(HWND(0), HOTKEY_ID_TOGGLE);
+
+        0
+    }
+
+    pub fn start_hotkey_thread(tx: Sender<MediaKeyCmd>) {
+        thread::spawn(move || {
+            unsafe { hotkey_thread(tx as Sender<MediaKeyCmd> as *const _ as *mut _ as isize) };
+        });
+    }
+}
+
 #[cfg(test)]
 mod testes {
     use super::*;
