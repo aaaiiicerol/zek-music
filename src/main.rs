@@ -3449,12 +3449,12 @@ mod media_keys {
 
     pub fn start_hotkey_thread(tx: Sender<MediaKeyCmd>) {
         thread::spawn(move || {
-            // Registrar hotkeys globais de mídia
-            let _ = RegisterHotKey(HWND(0), HOTKEY_ID_PREV, MOD_NOREPEAT, VK_MEDIA_PREV_TRACK.0 as u32);
-            let _ = RegisterHotKey(HWND(0), HOTKEY_ID_NEXT, MOD_NOREPEAT, VK_MEDIA_NEXT_TRACK.0 as u32);
-            let _ = RegisterHotKey(HWND(0), HOTKEY_ID_TOGGLE, MOD_NOREPEAT, VK_MEDIA_PLAY_PAUSE.0 as u32);
-
             unsafe {
+                // Registrar hotkeys globais de mídia
+                let _ = RegisterHotKey(HWND(0), HOTKEY_ID_PREV, MOD_NOREPEAT, VK_MEDIA_PREV_TRACK.0 as u32);
+                let _ = RegisterHotKey(HWND(0), HOTKEY_ID_NEXT, MOD_NOREPEAT, VK_MEDIA_NEXT_TRACK.0 as u32);
+                let _ = RegisterHotKey(HWND(0), HOTKEY_ID_TOGGLE, MOD_NOREPEAT, VK_MEDIA_PLAY_PAUSE.0 as u32);
+
                 let mut msg: MSG = std::mem::zeroed();
                 while GetMessageW(&mut msg, HWND(0), 0, 0).as_bool() {
                     if msg.message == WM_HOTKEY {
@@ -3468,11 +3468,11 @@ mod media_keys {
                     TranslateMessage(&msg);
                     DispatchMessageW(&msg);
                 }
-            }
 
-            let _ = UnregisterHotKey(HWND(0), HOTKEY_ID_PREV);
-            let _ = UnregisterHotKey(HWND(0), HOTKEY_ID_NEXT);
-            let _ = UnregisterHotKey(HWND(0), HOTKEY_ID_TOGGLE);
+                let _ = UnregisterHotKey(HWND(0), HOTKEY_ID_PREV);
+                let _ = UnregisterHotKey(HWND(0), HOTKEY_ID_NEXT);
+                let _ = UnregisterHotKey(HWND(0), HOTKEY_ID_TOGGLE);
+            }
         });
     }
 }
