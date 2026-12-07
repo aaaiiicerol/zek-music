@@ -13,7 +13,40 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Instalar Inno Setup 6
-        uses: ilammy/setup-innosetup@v1
+        shell: pwsh
+        run: |
+          $isUrls = @(
+            "https://jrsoftware.org/downloads/ISPack.exe",
+            "https://jrsoftware.org/files/ispack.exe",
+            "https://github.com/jrsoftware/innosetup/releases/download/6.2.2/ISPack.exe"
+          )
+          $isPath = "$env:RUNNER_TEMP\innosetup.exe"
+          $success = $false
+          foreach ($url in $isUrls) {
+            try {
+              Write-Host "Tentando baixar: $url"
+              Invoke-WebRequest -Uri $url -OutFile $isPath -UserAgent "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36" -MaximumRedirection 20 -TimeoutSec 60
+              if (Test-Path $isPath -PathType Leaf) {
+                $size = (Get-Item $isPath).Length
+                if ($size -gt 1000000) {
+                  Write-Host "Baixado com sucesso: $size bytes"
+                  $success = $true
+                  break
+                } else {
+                  Write-Host "Arquivo muito pequeno ($size bytes), tentando próxima URL"
+                  Remove-Item $isPath -Force
+                }
+              }
+            } catch {
+              Write-Host "Falhou: $($_.Exception.Message)"
+            }
+          }
+          if (-not $success) {
+            Write-Error "Não foi possível baixar o Inno Setup 6 de nenhuma URL"
+            exit 1
+          }
+          Start-Process -FilePath $isPath -ArgumentList "/SP-", "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NOCANCEL", "/NOICONS" -Wait
+          echo "Inno Setup instalado"
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
