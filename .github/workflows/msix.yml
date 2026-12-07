@@ -1,4 +1,4 @@
-name: Pacote MSIX (Microsoft Store)
+name: Pacote MSIX + Instalador + Portátil
 
 on:
   workflow_dispatch:
@@ -6,29 +6,41 @@ on:
     tags: ['v*']
 
 jobs:
-  msix:
+  build:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@v4
 
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - name: Instalar Inno Setup 6
+        shell: pwsh
+        run: |
+          $isUrl = "https://jrsoftware.org/downloads/is-6.exe"
+          $isPath = "$env:RUNNER_TEMP\innosetup.exe"
+          Invoke-WebRequest -Uri $isUrl -OutFile $isPath
+          Start-Process -FilePath $isPath -ArgumentList "/SP-", "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NOCANCEL", "/NOICONS" -Wait
+          echo "Inno Setup instalado"
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
         with:
-          shared-key: msix-store
+          targets: x86_64-pc-windows-msvc
 
-      - name: Compilar (build da Store, sem verificador de atualizacao)
+      - name: Compilar para MSIX (STORE_BUILD=true, sem verificador de atualizacao)
         env:
           STORE_BUILD: "true"
         run: cargo build --release
 
-      - name: Montar a pasta do pacote
+      - name: Montar pasta do MSIX
+        shell: pwsh
         run: |
           New-Item -ItemType Directory -Path msix_out\Assets -Force | Out-Null
           Copy-Item target\release\zek-music.exe msix_out\
           Copy-Item packaging\msix\AppxManifest.xml msix_out\
           Copy-Item packaging\msix\Assets\*.png msix_out\Assets\
 
-      - name: Empacotar com makeappx (sem assinar)
+      - name: Empacotar MSIX (sem assinar)
+        shell: pwsh
         run: |
           $mk = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin" -Recurse -Filter makeappx.exe |
                 Where-Object { $_.FullName -like "*\x64\*" } | Sort-Object FullName | Select-Object -Last 1
@@ -36,7 +48,50 @@ jobs:
           & $mk.FullName pack /d msix_out /p ZekMusic.msix /o
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - uses: actions/upload-artifact@v4
+      - name: Compilar para portátil e instalador (sem STORE_BUILD)
+        run: cargo build --release
+
+      - name: Criar versão portátil (.zip)
+        shell: pwsh
+        run: |
+          $ver = (Select-String '^version *= *"([^"]+)"' Cargo.toml).Matches[0].Groups[1].Value
+          $portdir = "portable\ZekMusic"
+          if (Test-Path $portdir) { Remove-Item -Recurse -Force $portdir }
+          New-Item -ItemType Directory -Path $portdir -Force | Out-Null
+          Copy-Item "target\release\zek-music.exe" -Destination "$portdir\"
+          Copy-Item "LICENSE" -Destination "$portdir\"
+          New-Item -ItemType File -Path "$portdir\portable.txt" | Out-Null
+          "Zek Music $ver — versão portátil para Windows`n`nComo usar:`n1. Abra a pasta `portable\ZekMusic``n2. Dê dois cliques em `zek-music.exe``n3. Configurações e playlists ficam na pasta `dados``n`nTeclas de mídia:`n- fn + f5: play/pause`n- fn + f6: música anterior`n- fn + f7: próxima música" | Out-File -FilePath "$portdir\LEIA-ME.txt" -Encoding utf8
+          Compress-Archive -Path "$portdir\*" -DestinationPath "ZekMusic-Windows-Portable-$ver.zip" -Force
+          echo "Portátil gerado: ZekMusic-Windows-Portable-$ver.zip"
+
+      - name: Criar instalador (.exe via Inno Setup)
+        shell: pwsh
+        run: |
+          $ver = (Select-String '^version *= *"([^"]+)"' Cargo.toml).Matches[0].Groups[1].Value
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            Write-Error "Inno Setup 6 não encontrado"
+            exit 1
+          }
+          & $iscc /DMyAppVersion=$ver packaging\windows\zek-music.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          echo "Instalador gerado: dist\ZekMusic-Setup.exe"
+
+      - name: Upload Artifact MSIX
+        uses: actions/upload-artifact@v4
         with:
           name: ZekMusic-MSIX
           path: ZekMusic.msix
+
+      - name: Upload Artifact Portátil
+        uses: actions/upload-artifact@v4
+        with:
+          name: ZekMusic-Portable
+          path: ZekMusic-Windows-Portable-*.zip
+
+      - name: Upload Artifact Instalador
+        uses: actions/upload-artifact@v4
+        with:
+          name: ZekMusic-Instalador
+          path: dist\ZekMusic-Setup.exe
