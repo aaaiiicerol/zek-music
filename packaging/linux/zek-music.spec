@@ -2,7 +2,7 @@
 %global debug_package %{nil}
 
 Name:           zek-music
-Version:        0.6.0
+Version:        0.6.2
 Release:        1
 Summary:        Player de músicas leve onde cada pasta vira uma playlist
 Summary(pt_BR): Player de músicas leve onde cada pasta vira uma playlist
@@ -59,6 +59,10 @@ update-desktop-database %{_datadir}/applications 2>/dev/null || :
 %{_datadir}/icons/hicolor/512x512/apps/zek-music.png
 
 %changelog
+* Mon Dec 07 2026 aaaiiicerol <270046641+aaaiiicerol@users.noreply.github.com> - 0.6.2
+- Controles na miniatura da barra de tarefas do Windows (Anterior, Tocar/Pausar, Próxima)
+- Correção das teclas de mídia (Fn) no Windows com SMTC nativo e WM_APPCOMMAND
+
 * Thu Nov 19 2026 aaaiiicerol <270046641+aaaiiicerol@users.noreply.github.com> - 0.6.0
 - Ordem natural das faixas e pelo número da etiqueta
 - Playlists de pastas desmontadas são preservadas

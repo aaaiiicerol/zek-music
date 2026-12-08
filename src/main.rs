@@ -28,7 +28,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 use souvlaki::{MediaControlEvent, MediaControls, MediaMetadata, MediaPlayback, MediaPosition, PlatformConfig};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -142,7 +142,8 @@ struct Meta {
 
 /// Build da Microsoft Store: compile com a variavel de ambiente STORE_BUILD=true.
 fn is_store_build() -> bool {
-    std::env::var("STORE_BUILD").ok().as_deref() == Some("true")
+    option_env!("STORE_BUILD") == Some("true")
+        || std::env::var("STORE_BUILD").ok().as_deref() == Some("true")
 }
 
 fn config_path() -> PathBuf {
@@ -1124,6 +1125,8 @@ fn columns(rect: Rect) -> (f32, f32, f32) {
 // programa em segundo plano (ex.: dentro de um jogo) e recebe as teclas de mídia.
 enum Cmd {
     PlayQueue { queue: Vec<PathBuf>, index: usize, playlist: Option<u64> },
+    /// Pré-carrega a fila sem iniciar a reprodução (para play via barra de tarefas / teclas de mídia).
+    LoadQueue { queue: Vec<PathBuf>, playlist: Option<u64> },
     /// Retomar a última sessão: mesma fila, posição e se deve voltar a tocar.
     Restore { queue: Vec<PathBuf>, index: usize, pos: f32, play: bool, playlist: Option<u64> },
     Play,
@@ -1369,6 +1372,14 @@ impl Engine {
                 self.queue_pl = playlist;
                 self.play_index(index);
             }
+            Cmd::LoadQueue { queue, playlist } => {
+                if self.queue.is_empty() && self.sink.is_none() && !queue.is_empty() {
+                    self.queue = queue;
+                    self.qindex = 0;
+                    self.queue_pl = playlist;
+                    self.publish_full();
+                }
+            }
             Cmd::Restore { queue, index, pos, play, playlist } => {
                 self.queue = queue;
                 self.queue_pl = playlist;
@@ -1461,8 +1472,16 @@ impl Engine {
         g.cover_gen += 1;
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", windows)))]
     fn mpris_update(&mut self, _meta_changed: bool) {}
+
+    #[cfg(windows)]
+    fn mpris_update(&mut self, meta_changed: bool) {
+        let pos = self.sink.as_ref().map_or(0.0, |s| s.get_pos().as_secs_f32());
+        let stopped = self.sink.is_none();
+        let paused = self.paused;
+        win_shell::notify_state(meta_changed, self.now.clone(), stopped, paused, pos);
+    }
 
     #[cfg(target_os = "linux")]
     fn mpris_update(&mut self, meta_changed: bool) {
@@ -1627,6 +1646,7 @@ impl Engine {
                 let _ = s.try_seek(Duration::ZERO);
             }
             self.publish_full();
+            self.mpris_update(false);
         } else {
             let i = if self.qindex == 0 { n - 1 } else { self.qindex - 1 };
             self.play_index(i);
@@ -1671,10 +1691,6 @@ enum Act {
     Prev,
     Seek(f32),
     VolChanged,
-    /// Teclas de mídia globais (Windows)
-    MediaPrev,
-    MediaNext,
-    MediaToggle,
 }
 
 struct ZekApp {
@@ -1722,11 +1738,6 @@ struct ZekApp {
     update_info: Option<(String, String)>,
     upd_dismissed: bool,
     show_settings: bool,
-    /// Teclas de mídia globais (Windows).
-    #[cfg(windows)]
-    media_tx: Sender<media_keys::MediaKeyCmd>,
-    #[cfg(windows)]
-    media_rx: Receiver<media_keys::MediaKeyCmd>,
     /// Playlist sendo arrastada na lista (para reordenar ao soltar).
     drag_pl: Option<u64>,
     drag_target: Option<usize>,
@@ -1780,9 +1791,7 @@ impl ZekApp {
         let (cover_tx, cover_rx) = mpsc::channel();
         let (upd_tx, upd_rx) = mpsc::channel();
         #[cfg(windows)]
-        let (media_tx, media_rx) = mpsc::channel();
-        #[cfg(windows)]
-        media_keys::start_hotkey_thread(media_tx.clone());
+        win_shell::install(extract_hwnd(cc), cmd_tx.clone());
         if mud0 {
             // começa silenciado se estava silenciado ao fechar
             let _ = cmd_tx.send(Cmd::Volume(0.0));
@@ -1832,10 +1841,6 @@ impl ZekApp {
             fs_rx,
             dirty_since: None,
             scan_rx: None,
-            #[cfg(windows)]
-            media_tx,
-            #[cfg(windows)]
-            media_rx,
         };
         app.refresh_root_ok();
         if !abertos.is_empty() {
@@ -2215,13 +2220,14 @@ impl ZekApp {
                 log_info(format!("nenhuma versão mais nova que {}", env!("CARGO_PKG_VERSION")));
             }
         }
-        // Teclas de mídia globais (Windows)
-        #[cfg(windows)]
-        while let Ok(cmd) = self.media_rx.try_recv() {
-            match cmd {
-                media_keys::MediaKeyCmd::Prev => self.handle(Act::MediaPrev),
-                media_keys::MediaKeyCmd::Next => self.handle(Act::MediaNext),
-                media_keys::MediaKeyCmd::Toggle => self.handle(Act::MediaToggle),
+        // Se ainda não há fila carregada no motor, pré-carrega a playlist selecionada
+        // (permite tocar direto pelos botões da barra de tarefas ou tecla Fn+Play mesmo minimizado)
+        if self.restore.is_none() && !self.snap.has_queue && !self.snap.active {
+            if let Some(sel) = self.selected {
+                let tr = self.tracks_of(sel);
+                if !tr.is_empty() {
+                    let _ = self.cmd_tx.send(Cmd::LoadQueue { queue: tr, playlist: Some(sel) });
+                }
             }
         }
         // Guarda de vez em quando o ponto onde parou (música, volume, posição)
@@ -2492,15 +2498,6 @@ impl ZekApp {
                 if r.is_err() {
                     log_warn(format!("não foi possível abrir {}", d.display()));
                 }
-            }
-            Act::MediaPrev => {
-                let _ = self.cmd_tx.send(Cmd::Prev);
-            }
-            Act::MediaNext => {
-                let _ = self.cmd_tx.send(Cmd::Next);
-            }
-            Act::MediaToggle => {
-                let _ = self.cmd_tx.send(Cmd::Toggle);
             }
             Act::Toggle => {
                 if self.snap.active || self.snap.has_queue {
@@ -3421,58 +3418,633 @@ fn build_viewport() -> egui::ViewportBuilder {
     vp
 }
 
-// ───────────────────────── Testes ─────────────────────────
-// ───────────────────────── Mídia e teclas globais (Windows) ─────────────────────────
-#[cfg(windows)]
-mod media_keys {
-    use std::sync::mpsc::Sender;
-    use std::thread;
+// ───────────────────────── Ícones da miniatura na barra de tarefas ─────────────────────────
+#[cfg(any(windows, test))]
+#[derive(Copy, Clone)]
+enum ThumbIconKind {
+    Prev,
+    Play,
+    Pause,
+    Next,
+}
 
-    use windows::Win32::Foundation::HWND;
+/// Gera um ícone PNG 32×32 RGBA com antialiasing e contorno escuro sutil
+/// (nítido tanto no tema escuro quanto no tema claro da barra de tarefas do Windows).
+#[cfg(any(windows, test))]
+fn render_thumb_icon_png(kind: ThumbIconKind) -> Option<Vec<u8>> {
+    const SIZE: u32 = 32;
+    let inside = |x: f32, y: f32| -> bool {
+        match kind {
+            ThumbIconKind::Prev => {
+                let bar = (6.0..=9.5).contains(&x) && (7.0..=25.0).contains(&y);
+                let tri = if (10.5..=25.0).contains(&x) {
+                    let t = (x - 10.5) / (25.0 - 10.5);
+                    (y - 16.0).abs() <= 9.0 * t
+                } else {
+                    false
+                };
+                bar || tri
+            }
+            ThumbIconKind::Play => {
+                if (8.5..=25.5).contains(&x) {
+                    let t = (25.5 - x) / (25.5 - 8.5);
+                    (y - 16.0).abs() <= 9.5 * t
+                } else {
+                    false
+                }
+            }
+            ThumbIconKind::Pause => {
+                let left = (8.0..=13.0).contains(&x) && (7.0..=25.0).contains(&y);
+                let right = (19.0..=24.0).contains(&x) && (7.0..=25.0).contains(&y);
+                left || right
+            }
+            ThumbIconKind::Next => {
+                let tri = if (7.0..=21.5).contains(&x) {
+                    let t = (21.5 - x) / (21.5 - 7.0);
+                    (y - 16.0).abs() <= 9.0 * t
+                } else {
+                    false
+                };
+                let bar = (22.5..=26.0).contains(&x) && (7.0..=25.0).contains(&y);
+                tri || bar
+            }
+        }
+    };
+
+    let mut cov = vec![0.0f32; (SIZE * SIZE) as usize];
+    for py in 0..SIZE {
+        for px in 0..SIZE {
+            let mut hits = 0u32;
+            for sy in 0..4 {
+                for sx in 0..4 {
+                    let x = px as f32 + (sx as f32 + 0.5) * 0.25;
+                    let y = py as f32 + (sy as f32 + 0.5) * 0.25;
+                    if inside(x, y) {
+                        hits += 1;
+                    }
+                }
+            }
+            cov[(py * SIZE + px) as usize] = hits as f32 / 16.0;
+        }
+    }
+
+    let mut img = image::RgbaImage::new(SIZE, SIZE);
+    for py in 0..SIZE {
+        for px in 0..SIZE {
+            let c = cov[(py * SIZE + px) as usize];
+            let mut border = 0.0f32;
+            for dy in -1i32..=1 {
+                for dx in -1i32..=1 {
+                    let nx = px as i32 + dx;
+                    let ny = py as i32 + dy;
+                    if nx >= 0 && nx < SIZE as i32 && ny >= 0 && ny < SIZE as i32 {
+                        let nc = cov[(ny as u32 * SIZE + nx as u32) as usize];
+                        if nc > border {
+                            border = nc;
+                        }
+                    }
+                }
+            }
+            let shadow_a = border * 0.65;
+            let fill_a = c;
+            let out_a = fill_a + shadow_a * (1.0 - fill_a);
+            if out_a > 0.001 {
+                let rgb = ((fill_a * 255.0) / out_a).clamp(0.0, 255.0) as u8;
+                let alpha = (out_a * 255.0).clamp(0.0, 255.0) as u8;
+                img.put_pixel(px, py, image::Rgba([rgb, rgb, rgb, alpha]));
+            } else {
+                img.put_pixel(px, py, image::Rgba([0, 0, 0, 0]));
+            }
+        }
+    }
+
+    let mut png = Vec::new();
+    img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).ok()?;
+    Some(png)
+}
+
+// ───────────────────────── Integração Windows: Barra de Tarefas + Teclas de Mídia ─────────────────────────
+#[cfg(windows)]
+mod win_shell {
+    use super::{
+        log_info, log_warn, render_thumb_icon_png, Cmd, MediaControlEvent, MediaControls,
+        MediaMetadata, MediaPlayback, MediaPosition, Meta, PlatformConfig, ThumbIconKind,
+    };
+    use std::cell::RefCell;
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use std::sync::atomic::{AtomicIsize, Ordering};
+    use std::sync::mpsc::Sender;
+    use std::sync::{Mutex, OnceLock};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
+    };
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        RegisterHotKey, UnregisterHotKey, VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE,
-        VK_MEDIA_PREV_TRACK, MOD_NOREPEAT,
+        RegisterHotKey, UnregisterHotKey, MOD_NOREPEAT, VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE,
+        VK_MEDIA_PREV_TRACK, VK_MEDIA_STOP,
+    };
+    use windows::Win32::UI::Shell::{
+        ITaskbarList3, TaskbarList, THBF_ENABLED, THB_FLAGS, THB_ICON, THB_TOOLTIP, THBN_CLICKED,
+        THUMBBUTTON, THUMBBUTTONMASK,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetMessageW, TranslateMessage, DispatchMessageW, MSG, WM_HOTKEY,
+        CallWindowProcW, DefWindowProcW, DestroyIcon, DispatchMessageW, GetMessageW, PostMessageW,
+        RegisterWindowMessageW, SetWindowLongPtrW, TranslateMessage, GWLP_WNDPROC, HICON, MSG,
+        WM_APP, WM_APPCOMMAND, WM_COMMAND, WM_HOTKEY, WM_NCDESTROY, WNDPROC,
     };
 
-    pub enum MediaKeyCmd {
-        Prev,
-        Next,
-        Toggle,
+    #[link(name = "user32")]
+    extern "system" {
+        fn CreateIconFromResourceEx(
+            presbits: *const u8,
+            dwressize: u32,
+            ficon: i32,
+            dwver: u32,
+            cxdesired: i32,
+            cydesired: i32,
+            flags: u32,
+        ) -> isize;
     }
+
+    const BTN_PREV: u32 = 1001;
+    const BTN_PLAY_PAUSE: u32 = 1002;
+    const BTN_NEXT: u32 = 1003;
+
+    const WM_APP_SYNC_MEDIA: u32 = WM_APP + 1;
+
+    // Constantes Win32 imutáveis de WM_APPCOMMAND (winuser.h)
+    const APPCOMMAND_MEDIA_NEXTTRACK: u16 = 11;
+    const APPCOMMAND_MEDIA_PREVIOUSTRACK: u16 = 12;
+    const APPCOMMAND_MEDIA_STOP: u16 = 13;
+    const APPCOMMAND_MEDIA_PLAY_PAUSE: u16 = 14;
+    const APPCOMMAND_MEDIA_PLAY: u16 = 46;
+    const APPCOMMAND_MEDIA_PAUSE: u16 = 47;
 
     const HOTKEY_ID_PREV: i32 = 1;
     const HOTKEY_ID_NEXT: i32 = 2;
     const HOTKEY_ID_TOGGLE: i32 = 3;
+    const HOTKEY_ID_STOP: i32 = 4;
 
-    pub fn start_hotkey_thread(tx: Sender<MediaKeyCmd>) {
-        thread::spawn(move || {
+    #[derive(Copy, Clone, PartialEq, Eq)]
+    enum MediaGroup {
+        PlayPause,
+        Next,
+        Prev,
+        Stop,
+    }
+
+    struct PendingMedia {
+        meta_changed: bool,
+        meta: Option<Meta>,
+        stopped: bool,
+        paused: bool,
+        pos: f32,
+    }
+
+    static WINDOW_HWND: AtomicIsize = AtomicIsize::new(0);
+    static PENDING_MEDIA: OnceLock<Mutex<Option<PendingMedia>>> = OnceLock::new();
+    static LAST_MEDIA_KEY: OnceLock<Mutex<Option<(MediaGroup, Instant)>>> = OnceLock::new();
+
+    struct WinShellState {
+        prev_wndproc: isize,
+        taskbar_created_msg: u32,
+        taskbar: Option<ITaskbarList3>,
+        buttons_added: bool,
+        is_playing: bool,
+        icon_prev: HICON,
+        icon_play: HICON,
+        icon_pause: HICON,
+        icon_next: HICON,
+        cmd_tx: Sender<Cmd>,
+        controls: Option<MediaControls>,
+    }
+
+    thread_local! {
+        static SHELL_STATE: RefCell<Option<WinShellState>> = const { RefCell::new(None) };
+    }
+
+    fn to_wide(s: &str) -> Vec<u16> {
+        OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    fn fill_tip(text: &str) -> [u16; 260] {
+        let mut buf = [0u16; 260];
+        for (dst, src) in buf.iter_mut().take(259).zip(text.encode_utf16()) {
+            *dst = src;
+        }
+        buf
+    }
+
+    fn make_hicon(kind: ThumbIconKind) -> HICON {
+        let Some(png) = render_thumb_icon_png(kind) else {
+            return HICON(0);
+        };
+        let raw = unsafe {
+            CreateIconFromResourceEx(
+                png.as_ptr(),
+                png.len() as u32,
+                1,          // TRUE = ícone
+                0x00030000, // versão padrão de recurso de ícone
+                32,
+                32,
+                0,          // LR_DEFAULTCOLOR
+            )
+        };
+        HICON(raw)
+    }
+
+    fn send_media_key(tx: &Sender<Cmd>, group: MediaGroup, cmd: Cmd) {
+        let lock = LAST_MEDIA_KEY.get_or_init(|| Mutex::new(None));
+        {
+            let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let now = Instant::now();
+            if let Some((prev_group, prev_at)) = *g {
+                if prev_group == group && now.duration_since(prev_at) < Duration::from_millis(180) {
+                    return;
+                }
+            }
+            *g = Some((group, now));
+        }
+        let _ = tx.send(cmd);
+    }
+
+    impl WinShellState {
+        fn build_buttons(&self) -> [THUMBBUTTON; 3] {
+            let mask = THUMBBUTTONMASK(THB_ICON.0 | THB_TOOLTIP.0 | THB_FLAGS.0);
+            let (center_icon, center_tip) = if self.is_playing {
+                (self.icon_pause, "Pausar")
+            } else {
+                (self.icon_play, "Tocar")
+            };
+            [
+                THUMBBUTTON {
+                    dwMask: mask,
+                    iId: BTN_PREV,
+                    iBitmap: 0,
+                    hIcon: self.icon_prev,
+                    szTip: fill_tip("Anterior"),
+                    dwFlags: THBF_ENABLED,
+                },
+                THUMBBUTTON {
+                    dwMask: mask,
+                    iId: BTN_PLAY_PAUSE,
+                    iBitmap: 0,
+                    hIcon: center_icon,
+                    szTip: fill_tip(center_tip),
+                    dwFlags: THBF_ENABLED,
+                },
+                THUMBBUTTON {
+                    dwMask: mask,
+                    iId: BTN_NEXT,
+                    iBitmap: 0,
+                    hIcon: self.icon_next,
+                    szTip: fill_tip("Próxima"),
+                    dwFlags: THBF_ENABLED,
+                },
+            ]
+        }
+
+        fn ensure_toolbar(&mut self, hwnd: HWND, force_recreate: bool) {
+            if force_recreate {
+                self.taskbar = None;
+                self.buttons_added = false;
+            }
             unsafe {
-                let _ = RegisterHotKey(HWND(0), HOTKEY_ID_PREV, MOD_NOREPEAT, VK_MEDIA_PREV_TRACK.0 as u32);
-                let _ = RegisterHotKey(HWND(0), HOTKEY_ID_NEXT, MOD_NOREPEAT, VK_MEDIA_NEXT_TRACK.0 as u32);
-                let _ = RegisterHotKey(HWND(0), HOTKEY_ID_TOGGLE, MOD_NOREPEAT, VK_MEDIA_PLAY_PAUSE.0 as u32);
+                if self.taskbar.is_none() {
+                    let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+                    let tb_res: windows::core::Result<ITaskbarList3> =
+                        CoCreateInstance(&TaskbarList, None, CLSCTX_INPROC_SERVER);
+                    if let Ok(tb) = tb_res {
+                        if tb.HrInit().is_ok() {
+                            self.taskbar = Some(tb);
+                        }
+                    }
+                }
+                if let Some(tb) = &self.taskbar {
+                    let buttons = self.build_buttons();
+                    if !self.buttons_added {
+                        if tb.ThumbBarAddButtons(hwnd, &buttons).is_ok() {
+                            self.buttons_added = true;
+                        }
+                    } else {
+                        let _ = tb.ThumbBarUpdateButtons(hwnd, &buttons);
+                    }
+                }
+            }
+        }
 
-                let mut msg: MSG = std::mem::zeroed();
-                while GetMessageW(&mut msg, HWND(0), 0, 0).as_bool() {
-                    if msg.message == WM_HOTKEY {
-                        match msg.wParam.0 as i32 {
-                            HOTKEY_ID_PREV => { let _ = tx.send(MediaKeyCmd::Prev); }
-                            HOTKEY_ID_NEXT => { let _ = tx.send(MediaKeyCmd::Next); }
-                            HOTKEY_ID_TOGGLE => { let _ = tx.send(MediaKeyCmd::Toggle); }
+        fn sync_media(&mut self, hwnd: HWND) {
+            let pending = PENDING_MEDIA
+                .get_or_init(|| Mutex::new(None))
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            let Some(p) = pending else { return };
+
+            let playing = !p.stopped && !p.paused;
+            let state_changed = playing != self.is_playing;
+            self.is_playing = playing;
+            if state_changed || !self.buttons_added {
+                self.ensure_toolbar(hwnd, false);
+            }
+
+            if let Some(c) = self.controls.as_mut() {
+                if p.meta_changed {
+                    if let Some(n) = &p.meta {
+                        let dur = if n.duration.is_finite() { n.duration.max(0.0) } else { 0.0 };
+                        let _ = c.set_metadata(MediaMetadata {
+                            title: Some(n.title.as_str()),
+                            artist: Some(n.artist.as_str()),
+                            album: Some(n.album.as_str()),
+                            cover_url: None,
+                            duration: Some(Duration::from_secs_f32(dur)),
+                        });
+                    }
+                }
+                let pos = if p.pos.is_finite() { p.pos.max(0.0) } else { 0.0 };
+                let progress = Some(MediaPosition(Duration::from_secs_f32(pos)));
+                let pb = if p.stopped {
+                    MediaPlayback::Stopped
+                } else if p.paused {
+                    MediaPlayback::Paused { progress }
+                } else {
+                    MediaPlayback::Playing { progress }
+                };
+                let _ = c.set_playback(pb);
+            }
+        }
+
+        fn destroy_icons(&mut self) {
+            unsafe {
+                for icon in [self.icon_prev, self.icon_play, self.icon_pause, self.icon_next] {
+                    if icon.0 != 0 {
+                        let _ = DestroyIcon(icon);
+                    }
+                }
+            }
+            self.icon_prev = HICON(0);
+            self.icon_play = HICON(0);
+            self.icon_pause = HICON(0);
+            self.icon_next = HICON(0);
+        }
+    }
+
+    fn make_smtc(hwnd_raw: isize, tx: Sender<Cmd>) -> Option<MediaControls> {
+        let cfg = PlatformConfig {
+            dbus_name: "zek_music",
+            display_name: "Zek Music",
+            hwnd: Some(hwnd_raw as *mut std::ffi::c_void),
+        };
+        let mut c = match MediaControls::new(cfg) {
+            Ok(c) => c,
+            Err(e) => {
+                log_warn(format!("SMTC indisponível ({e:?}); usando teclas globais"));
+                return None;
+            }
+        };
+        let r = c.attach(move |ev: MediaControlEvent| match ev {
+            MediaControlEvent::Play => send_media_key(&tx, MediaGroup::PlayPause, Cmd::Play),
+            MediaControlEvent::Pause => send_media_key(&tx, MediaGroup::PlayPause, Cmd::Pause),
+            MediaControlEvent::Toggle => send_media_key(&tx, MediaGroup::PlayPause, Cmd::Toggle),
+            MediaControlEvent::Next => send_media_key(&tx, MediaGroup::Next, Cmd::Next),
+            MediaControlEvent::Previous => send_media_key(&tx, MediaGroup::Prev, Cmd::Prev),
+            MediaControlEvent::Stop => send_media_key(&tx, MediaGroup::Stop, Cmd::Stop),
+            MediaControlEvent::SetPosition(MediaPosition(d)) => {
+                let _ = tx.send(Cmd::Seek(d.as_secs_f32()));
+            }
+            _ => {}
+        });
+        if let Err(e) = r {
+            log_warn(format!("falha ao conectar SMTC ({e:?}); usando teclas globais"));
+            return None;
+        }
+        log_info("controles de mídia do Windows (SMTC) ativos");
+        Some(c)
+    }
+
+    fn start_hotkey_fallback(tx: Sender<Cmd>) {
+        thread::spawn(move || unsafe {
+            let _ = RegisterHotKey(HWND(0), HOTKEY_ID_PREV, MOD_NOREPEAT, VK_MEDIA_PREV_TRACK.0 as u32);
+            let _ = RegisterHotKey(HWND(0), HOTKEY_ID_NEXT, MOD_NOREPEAT, VK_MEDIA_NEXT_TRACK.0 as u32);
+            let _ = RegisterHotKey(HWND(0), HOTKEY_ID_TOGGLE, MOD_NOREPEAT, VK_MEDIA_PLAY_PAUSE.0 as u32);
+            let _ = RegisterHotKey(HWND(0), HOTKEY_ID_STOP, MOD_NOREPEAT, VK_MEDIA_STOP.0 as u32);
+
+            let mut msg: MSG = std::mem::zeroed();
+            while GetMessageW(&mut msg, HWND(0), 0, 0).as_bool() {
+                if msg.message == WM_HOTKEY {
+                    match msg.wParam.0 as i32 {
+                        HOTKEY_ID_PREV => send_media_key(&tx, MediaGroup::Prev, Cmd::Prev),
+                        HOTKEY_ID_NEXT => send_media_key(&tx, MediaGroup::Next, Cmd::Next),
+                        HOTKEY_ID_TOGGLE => send_media_key(&tx, MediaGroup::PlayPause, Cmd::Toggle),
+                        HOTKEY_ID_STOP => send_media_key(&tx, MediaGroup::Stop, Cmd::Stop),
+                        _ => {}
+                    }
+                }
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+
+            let _ = UnregisterHotKey(HWND(0), HOTKEY_ID_PREV);
+            let _ = UnregisterHotKey(HWND(0), HOTKEY_ID_NEXT);
+            let _ = UnregisterHotKey(HWND(0), HOTKEY_ID_TOGGLE);
+            let _ = UnregisterHotKey(HWND(0), HOTKEY_ID_STOP);
+        });
+    }
+
+    unsafe extern "system" fn wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        let (prev_raw, taskbar_msg) = SHELL_STATE.with(|cell| {
+            cell.try_borrow()
+                .ok()
+                .and_then(|g| g.as_ref().map(|s| (s.prev_wndproc, s.taskbar_created_msg)))
+                .unwrap_or((0, 0))
+        });
+
+        if taskbar_msg != 0 && msg == taskbar_msg {
+            SHELL_STATE.with(|cell| {
+                if let Ok(mut g) = cell.try_borrow_mut() {
+                    if let Some(s) = g.as_mut() {
+                        s.ensure_toolbar(hwnd, true);
+                    }
+                }
+            });
+            return LRESULT(0);
+        }
+
+        match msg {
+            WM_APP_SYNC_MEDIA => {
+                SHELL_STATE.with(|cell| {
+                    if let Ok(mut g) = cell.try_borrow_mut() {
+                        if let Some(s) = g.as_mut() {
+                            s.sync_media(hwnd);
+                        }
+                    }
+                });
+                return LRESULT(0);
+            }
+            WM_COMMAND => {
+                let code = ((wparam.0 >> 16) & 0xFFFF) as u32;
+                let id = (wparam.0 & 0xFFFF) as u32;
+                if code == THBN_CLICKED as u32 {
+                    let tx = SHELL_STATE.with(|cell| {
+                        cell.try_borrow()
+                            .ok()
+                            .and_then(|g| g.as_ref().map(|s| s.cmd_tx.clone()))
+                    });
+                    if let Some(tx) = tx {
+                        match id {
+                            BTN_PREV => {
+                                let _ = tx.send(Cmd::Prev);
+                                return LRESULT(0);
+                            }
+                            BTN_PLAY_PAUSE => {
+                                let _ = tx.send(Cmd::Toggle);
+                                return LRESULT(0);
+                            }
+                            BTN_NEXT => {
+                                let _ = tx.send(Cmd::Next);
+                                return LRESULT(0);
+                            }
                             _ => {}
                         }
                     }
-                    TranslateMessage(&msg);
-                    DispatchMessageW(&msg);
                 }
+            }
+            WM_APPCOMMAND => {
+                let app_cmd = ((lparam.0 as usize >> 16) & 0x0FFF) as u16;
+                let mapped = match app_cmd {
+                    APPCOMMAND_MEDIA_PLAY_PAUSE => Some((MediaGroup::PlayPause, Cmd::Toggle)),
+                    APPCOMMAND_MEDIA_PLAY => Some((MediaGroup::PlayPause, Cmd::Play)),
+                    APPCOMMAND_MEDIA_PAUSE => Some((MediaGroup::PlayPause, Cmd::Pause)),
+                    APPCOMMAND_MEDIA_NEXTTRACK => Some((MediaGroup::Next, Cmd::Next)),
+                    APPCOMMAND_MEDIA_PREVIOUSTRACK => Some((MediaGroup::Prev, Cmd::Prev)),
+                    APPCOMMAND_MEDIA_STOP => Some((MediaGroup::Stop, Cmd::Stop)),
+                    _ => None,
+                };
+                if let Some((group, cmd)) = mapped {
+                    let tx = SHELL_STATE.with(|cell| {
+                        cell.try_borrow()
+                            .ok()
+                            .and_then(|g| g.as_ref().map(|s| s.cmd_tx.clone()))
+                    });
+                    if let Some(tx) = tx {
+                        send_media_key(&tx, group, cmd);
+                        return LRESULT(1);
+                    }
+                }
+            }
+            WM_NCDESTROY => {
+                WINDOW_HWND.store(0, Ordering::SeqCst);
+                let old_state = SHELL_STATE.with(|cell| {
+                    cell.try_borrow_mut().ok().and_then(|mut g| g.take())
+                });
+                if let Some(mut s) = old_state {
+                    if s.prev_wndproc != 0 {
+                        SetWindowLongPtrW(hwnd, GWLP_WNDPROC, s.prev_wndproc);
+                    }
+                    s.destroy_icons();
+                }
+            }
+            _ => {}
+        }
 
-                let _ = UnregisterHotKey(HWND(0), HOTKEY_ID_PREV);
-                let _ = UnregisterHotKey(HWND(0), HOTKEY_ID_NEXT);
-                let _ = UnregisterHotKey(HWND(0), HOTKEY_ID_TOGGLE);
+        if prev_raw != 0 {
+            let prev: WNDPROC = std::mem::transmute(prev_raw);
+            CallWindowProcW(prev, hwnd, msg, wparam, lparam)
+        } else {
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+    }
+
+    pub fn install(hwnd_raw: Option<isize>, tx: Sender<Cmd>) {
+        let Some(hwnd_raw) = hwnd_raw else {
+            log_warn("HWND indisponível; iniciando fallback de teclas de mídia");
+            start_hotkey_fallback(tx);
+            return;
+        };
+
+        let controls = make_smtc(hwnd_raw, tx.clone());
+        if controls.is_none() {
+            start_hotkey_fallback(tx.clone());
+        }
+
+        let hwnd = HWND(hwnd_raw);
+        let msg_name = to_wide("TaskbarButtonCreated");
+        let taskbar_created_msg = unsafe { RegisterWindowMessageW(PCWSTR::from_raw(msg_name.as_ptr())) };
+
+        let mut state = WinShellState {
+            prev_wndproc: 0,
+            taskbar_created_msg,
+            taskbar: None,
+            buttons_added: false,
+            is_playing: false,
+            icon_prev: make_hicon(ThumbIconKind::Prev),
+            icon_play: make_hicon(ThumbIconKind::Play),
+            icon_pause: make_hicon(ThumbIconKind::Pause),
+            icon_next: make_hicon(ThumbIconKind::Next),
+            cmd_tx: tx,
+            controls,
+        };
+
+        unsafe {
+            let prev = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, (wnd_proc as *const ()) as isize);
+            state.prev_wndproc = prev;
+        }
+        WINDOW_HWND.store(hwnd_raw, Ordering::SeqCst);
+
+        // Guarda no thread-local ANTES de chamar COM/Shell para que mensagens síncronas
+        // enviadas à janela já encontrem o prev_wndproc corretamente.
+        SHELL_STATE.with(|cell| {
+            *cell.borrow_mut() = Some(state);
+        });
+        SHELL_STATE.with(|cell| {
+            if let Ok(mut g) = cell.try_borrow_mut() {
+                if let Some(s) = g.as_mut() {
+                    s.ensure_toolbar(hwnd, false);
+                    s.sync_media(hwnd);
+                }
             }
         });
+    }
+
+    pub fn notify_state(meta_changed: bool, meta: Option<Meta>, stopped: bool, paused: bool, pos: f32) {
+        let lock = PENDING_MEDIA.get_or_init(|| Mutex::new(None));
+        {
+            let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let prev_meta_changed = g.as_ref().map_or(false, |p| p.meta_changed);
+            *g = Some(PendingMedia {
+                meta_changed: meta_changed || prev_meta_changed,
+                meta,
+                stopped,
+                paused,
+                pos,
+            });
+        }
+        let raw = WINDOW_HWND.load(Ordering::SeqCst);
+        if raw != 0 {
+            unsafe {
+                let _ = PostMessageW(HWND(raw), WM_APP_SYNC_MEDIA, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn extract_hwnd(cc: &eframe::CreationContext<'_>) -> Option<isize> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let handle = cc.window_handle().ok()?;
+    match handle.as_raw() {
+        RawWindowHandle::Win32(h) => Some(h.hwnd.get()),
+        _ => None,
     }
 }
 
@@ -3533,6 +4105,19 @@ mod testes {
         assert_eq!(fmt_stamp(0), "1970-01-01 00:00:00");
         assert_eq!(fmt_stamp(1_767_225_600), "2026-01-01 00:00:00");
     }
+
+    #[test]
+    fn icones_miniatura_validos() {
+        for kind in [ThumbIconKind::Prev, ThumbIconKind::Play, ThumbIconKind::Pause, ThumbIconKind::Next] {
+            let png = render_thumb_icon_png(kind).expect("deve gerar PNG do ícone");
+            let img = image::load_from_memory(&png).expect("PNG deve ser válido").to_rgba8();
+            assert_eq!(img.dimensions(), (32, 32));
+            let opacos = img.pixels().filter(|p| p[3] > 200).count();
+            let transparentes = img.pixels().filter(|p| p[3] == 0).count();
+            assert!(opacos > 40, "ícone deve ter pixels visíveis");
+            assert!(transparentes > 200, "ícone deve ter fundo transparente");
+        }
+    }
 }
 
 #[cfg(not(windows))]
@@ -3545,16 +4130,18 @@ fn main() -> eframe::Result<()> {
 #[cfg(windows)]
 fn main() -> eframe::Result<()> {
     log_init();
-    use std::os::windows::ffi::OsStrExt;
-    // Define o AppUserModelID para que a Thumbnail Toolbar e as associações de arquivo funcionem corretamente no Windows
-    unsafe {
-        let wide: Vec<u16> = std::ffi::OsStr::new("aaaiiicerol.ZekMusic")
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        let _ = windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID(
-            windows::core::PCWSTR::from_raw(wide.as_ptr()),
-        );
+    // Em pacotes MSIX (Microsoft Store) o Windows já define o AppUserModelID pelo manifesto.
+    if !is_store_build() {
+        use std::os::windows::ffi::OsStrExt;
+        unsafe {
+            let wide: Vec<u16> = std::ffi::OsStr::new("aaaiiicerol.ZekMusic")
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            let _ = windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID(
+                windows::core::PCWSTR::from_raw(wide.as_ptr()),
+            );
+        }
     }
     // 1ª tentativa: DirectX (funciona até em máquinas virtuais, sem placa de vídeo)
     let opts = eframe::NativeOptions { viewport: build_viewport(), renderer: eframe::Renderer::Wgpu, ..Default::default() };

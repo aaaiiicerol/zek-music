@@ -2,6 +2,7 @@
 fn main() {
     println!("cargo:rerun-if-changed=packaging/zek-music.ico");
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-env-changed=STORE_BUILD");
     #[cfg(windows)]
     {
         let mut res = winresource::WindowsResource::new();

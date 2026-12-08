@@ -4792,7 +4792,7 @@ dependencies = [
 
 [[package]]
 name = "zek-music"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "dirs",
  "eframe",
@@ -4800,6 +4800,7 @@ dependencies = [
  "lofty",
  "notify",
  "rand 0.8.8",
+ "raw-window-handle",
  "rfd",
  "rodio",
  "serde",

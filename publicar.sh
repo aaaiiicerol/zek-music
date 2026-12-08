@@ -7,7 +7,7 @@ cd "$(dirname "$0")"
 REPO="zek-music"
 # ⚠️ ATENÇÃO: esta é a versão que vira tag e dispara a compilação dos pacotes
 # (.deb, .rpm, AppImage, Windows). Troque aqui sempre que publicar uma nova.
-VERSAO="v0.6.0"
+VERSAO="v0.6.2"
 DESC="Player de músicas leve para Linux e Windows onde cada pasta vira uma playlist. Feito em Rust."
 
 echo "=== Publicando o Zek Music no GitHub ==="
